@@ -30,12 +30,6 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   int _selectedIndex = 0;
 
-  final _pages = const [
-    Center(child: Text('Home', style: TextStyle(fontSize: 24, color: Colors.white))),
-    Center(child: Text('Messages', style: TextStyle(fontSize: 24, color: Colors.white))),
-    Center(child: Text('Notifications', style: TextStyle(fontSize: 24, color: Colors.white))),
-    Center(child: Text('Layers', style: TextStyle(fontSize: 24, color: Colors.white))),
-  ];
 
   /// Builds tab config with both SF Symbol names (iOS) and codepoints (Android).
   static Map<String, dynamic> _tabIcon({
@@ -74,27 +68,11 @@ class _HomeScreenState extends State<HomeScreen> {
       backgroundColor: Colors.black,
       body: Stack(
         children: [
-          // Page content with slide animation
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 300),
-            transitionBuilder: (child, animation) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(0.3, 0),
-                  end: Offset.zero,
-                ).animate(CurvedAnimation(
-                  parent: animation,
-                  curve: Curves.easeOutCubic,
-                )),
-                child: FadeTransition(
-                  opacity: animation,
-                  child: child,
-                ),
-              );
-            },
-            child: SizedBox.expand(
-              key: ValueKey(_selectedIndex),
-              child: _pages[_selectedIndex],
+          // Wallpaper background
+          Positioned.fill(
+            child: Image.asset(
+              'assets/image.jpg',
+              fit: BoxFit.cover,
             ),
           ),
 

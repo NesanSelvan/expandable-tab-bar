@@ -3,20 +3,20 @@ package com.nutriscan.expandable_tab_bar
 import android.animation.AnimatorSet
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
-import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.LinearLayout
@@ -51,7 +51,6 @@ data class BarStyle(
     var gridLabelColor: Int = 0xFF8E8E93.toInt(),
     var gridIconColor: Int = 0xFFFFFFFF.toInt(),
     var enableGlossy: Boolean = true,
-    var glossyBlurRadius: Float = 20f,
     var collapsedRadius: Float = 30f,
     var expandedRadius: Float = 22f,
     var gridItemRadius: Float = 16f,
@@ -86,28 +85,65 @@ private class FontIconView(context: Context) : View(context) {
     }
 }
 
-/** Liquid glass specular highlight — bright top edge, subtle bottom reflection. */
+/**
+ * Simulates Apple's Liquid Glass effect on Android.
+ * Multi-layer: specular top highlight + radial light refraction + bottom reflection.
+ */
 private class LiquidGlassOverlay(context: Context) : View(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val specularPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val refractionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
+        if (w == 0f || h == 0f) return
 
-        // Specular highlight: bright top → transparent middle → subtle bottom reflection
-        paint.shader = LinearGradient(
+        // Layer 1: Vertical specular — bright top edge fading down
+        specularPaint.shader = LinearGradient(
             0f, 0f, 0f, h,
             intArrayOf(
-                Color.argb(36, 255, 255, 255),   // top edge shine
-                Color.argb(12, 255, 255, 255),   // upper glow
-                Color.argb(0, 255, 255, 255),    // transparent middle
-                Color.argb(5, 255, 255, 255),    // subtle bottom reflection
+                Color.argb(45, 255, 255, 255),  // bright top edge
+                Color.argb(15, 255, 255, 255),  // upper glow
+                Color.argb(0, 0, 0, 0),         // transparent middle
+                Color.argb(3, 255, 255, 255),   // subtle bottom reflection
+                Color.argb(10, 255, 255, 255),  // bottom edge light
             ),
-            floatArrayOf(0f, 0.15f, 0.6f, 1f),
+            floatArrayOf(0f, 0.12f, 0.5f, 0.88f, 1f),
             Shader.TileMode.CLAMP
         )
-        canvas.drawRect(0f, 0f, w, h, paint)
+        canvas.drawRect(0f, 0f, w, h, specularPaint)
+
+        // Layer 2: Radial light refraction (top-center highlight like light hitting glass)
+        refractionPaint.shader = RadialGradient(
+            w * 0.5f, h * 0.1f, w * 0.6f,
+            intArrayOf(
+                Color.argb(20, 255, 255, 255),
+                Color.argb(5, 255, 255, 255),
+                Color.argb(0, 0, 0, 0),
+            ),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(0f, 0f, w, h * 0.5f, refractionPaint)
+
+        // Layer 3: Inner edge highlight (top border glow)
+        edgePaint.shader = LinearGradient(
+            0f, 0f, w, 0f,
+            intArrayOf(
+                Color.argb(0, 255, 255, 255),
+                Color.argb(30, 255, 255, 255),
+                Color.argb(30, 255, 255, 255),
+                Color.argb(0, 255, 255, 255),
+            ),
+            floatArrayOf(0f, 0.2f, 0.8f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawLine(0f, 0.5f, w, 0.5f, edgePaint)
     }
 }
 
@@ -299,7 +335,6 @@ class ExpandableTabBarNativeView(
             gridLabelColor = (s["gridLabelColor"] as? Int) ?: style.gridLabelColor,
             gridIconColor = (s["gridIconColor"] as? Int) ?: style.gridIconColor,
             enableGlossy = (s["enableGlossyEffect"] as? Boolean) ?: style.enableGlossy,
-            glossyBlurRadius = ((s["glossyBlurRadius"] as? Double) ?: style.glossyBlurRadius.toDouble()).toFloat(),
             collapsedRadius = ((s["collapsedCornerRadius"] as? Double) ?: style.collapsedRadius.toDouble()).toFloat(),
             expandedRadius = ((s["expandedCornerRadius"] as? Double) ?: style.expandedRadius.toDouble()).toFloat(),
             gridItemRadius = ((s["gridItemCornerRadius"] as? Double) ?: style.gridItemRadius.toDouble()).toFloat(),
@@ -326,20 +361,19 @@ class ExpandableTabBarNativeView(
         val showToggle = style.togglePosition != "none" && gridItems.isNotEmpty()
         val isLeft = style.togglePosition == "left"
 
-        // Pill background — liquid glass effect
+        // Pill background — Apple Liquid Glass simulation
+        pillBgDrawable.cornerRadius = dpToPxF(style.collapsedRadius)
         if (style.enableGlossy) {
-            // Semi-transparent base for glass look
+            // Semi-transparent glass base
             pillBgDrawable.setColor(Color.argb(
-                (Color.alpha(style.backgroundColor) * 0.5f).toInt(),
+                (Color.alpha(style.backgroundColor) * 0.4f).toInt().coerceAtLeast(40),
                 Color.red(style.backgroundColor),
                 Color.green(style.backgroundColor),
                 Color.blue(style.backgroundColor)
             ))
-            pillBgDrawable.cornerRadius = dpToPxF(style.collapsedRadius)
-            // Gradient border (brighter on top)
-            pillBgDrawable.setStroke(dpToPx(1), Color.argb(46, 255, 255, 255))
+            pillBgDrawable.setStroke(dpToPx(1), Color.argb(50, 255, 255, 255))
 
-            // Specular highlight overlay
+            // Multi-layer specular + refraction overlay (simulates Apple Liquid Glass)
             val specular = LiquidGlassOverlay(context)
             specular.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -348,7 +382,6 @@ class ExpandableTabBarNativeView(
             pillContainer.addView(specular, 0)
         } else {
             pillBgDrawable.setColor(style.backgroundColor)
-            pillBgDrawable.cornerRadius = dpToPxF(style.collapsedRadius)
             pillBgDrawable.setStroke(1, Color.argb(25, 255, 255, 255))
         }
 
@@ -466,13 +499,6 @@ class ExpandableTabBarNativeView(
             FrameLayout.LayoutParams.MATCH_PARENT
         ).apply { gravity = Gravity.CENTER }
 
-        // Ripple effect on tap
-        val tabBg = GradientDrawable()
-        tabBg.shape = GradientDrawable.OVAL
-        tabBg.setColor(Color.TRANSPARENT)
-        container.background = makeRipple(tabBg)
-        container.isClickable = true
-
         container.addView(iconView)
         container.setOnClickListener {
             if (style.enableHaptic) {
@@ -583,36 +609,19 @@ class ExpandableTabBarNativeView(
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
+        // Flat background — glows on tap via ripple
         val gridBg = GradientDrawable()
         gridBg.cornerRadius = dpToPxF(style.gridItemRadius)
-        if (style.enableGlossy) {
-            gridBg.setColor(Color.argb(
-                (Color.alpha(style.gridIconBgColor) * 0.5f).toInt().coerceAtLeast(60),
-                Color.red(style.gridIconBgColor),
-                Color.green(style.gridIconBgColor),
-                Color.blue(style.gridIconBgColor)
-            ))
-            gridBg.setStroke(1, Color.argb(30, 255, 255, 255))
-        } else {
-            gridBg.setColor(style.gridIconBgColor)
-        }
+        gridBg.setColor(style.gridIconBgColor)
 
         val iconContainer = FrameLayout(context).apply {
             background = makeRipple(gridBg)
-            isClickable = false
+            isClickable = true
+            isFocusable = true
             clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(gridItemSizePx, gridItemSizePx).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
             }
-        }
-
-        if (style.enableGlossy) {
-            val spec = LiquidGlassOverlay(context)
-            spec.layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            iconContainer.addView(spec)
         }
 
         val iconView = makeFontIconView(item.codePoint, style.gridIconColor, 22f)
@@ -620,6 +629,7 @@ class ExpandableTabBarNativeView(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ).apply { gravity = Gravity.CENTER }
+        iconView.isClickable = false
         iconContainer.addView(iconView)
 
         val label = TextView(context).apply {
@@ -637,7 +647,8 @@ class ExpandableTabBarNativeView(
         cell.addView(iconContainer)
         cell.addView(label)
 
-        cell.setOnClickListener {
+        // Click on iconContainer (has ripple), not cell
+        iconContainer.setOnClickListener {
             if (style.enableHaptic) {
                 it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             }
@@ -695,10 +706,11 @@ class ExpandableTabBarNativeView(
             addUpdateListener { toggleButton?.rotation = it.animatedValue as Float }
         }
 
+        // Bouncy spring animation for expand/collapse
         AnimatorSet().apply {
             playTogether(heightAnim, radiusAnim, tabsAlpha, gridAlpha, highlightAlpha, rotationAnim)
-            duration = style.animationDurationMs
-            interpolator = AccelerateDecelerateInterpolator()
+            duration = style.animationDurationMs + 150
+            interpolator = android.view.animation.OvershootInterpolator(1.2f)
             start()
         }
     }
@@ -759,11 +771,4 @@ class ExpandableTabBarNativeView(
         return RippleDrawable(rippleColor, bgDrawable, mask)
     }
 
-    private fun lightenColor(color: Int, amount: Float): Int {
-        val a = Color.alpha(color)
-        val r = minOf((Color.red(color) + 255 * amount).toInt(), 255)
-        val g = minOf((Color.green(color) + 255 * amount).toInt(), 255)
-        val b = minOf((Color.blue(color) + 255 * amount).toInt(), 255)
-        return Color.argb(a, r, g, b)
-    }
 }
