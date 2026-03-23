@@ -69,14 +69,50 @@ class ExpandableTabBarPlatformView: NSObject, FlutterPlatformView {
     ])
 
     channel.setMethodCallHandler { [weak self] call, result in
-      if call.method == "updateConfig", let newArgs = call.arguments as? [String: Any] {
-        let newIndex = newArgs["selectedIndex"] as? Int ?? 0
-        let oldIndex = self?.tabBarView.currentSelectedIndex ?? 0
-        if newIndex != oldIndex {
-          self?.tabBarView.updateSelectedIndex(newIndex)
+      guard let self = self else { result(nil); return }
+      switch call.method {
+      case "setSelectedIndex":
+        if let args = call.arguments as? [String: Any],
+           let idx = args["index"] as? Int {
+          if idx != self.tabBarView.currentSelectedIndex {
+            self.tabBarView.updateSelectedIndex(idx)
+          }
         }
         result(nil)
-      } else {
+      case "setStyle":
+        if let styleArgs = call.arguments as? [String: Any] {
+          self.tabBarView.updateStyle(styleArgs)
+        }
+        result(nil)
+      case "setItems":
+        if let args = call.arguments as? [String: Any] {
+          let tabs = (args["tabs"] as? [[String: Any]])?.map {
+            NativeTabItem(
+              icon: $0["icon"] as? String ?? "circle",
+              activeIcon: $0["activeIcon"] as? String,
+              label: $0["label"] as? String
+            )
+          } ?? []
+          let gridItems = (args["gridItems"] as? [[String: Any]])?.map {
+            NativeGridItem(
+              icon: $0["icon"] as? String ?? "circle",
+              label: $0["label"] as? String ?? ""
+            )
+          } ?? []
+          let selectedIndex = args["selectedIndex"] as? Int ?? 0
+          self.tabBarView.updateItems(tabs: tabs, gridItems: gridItems, selectedIndex: selectedIndex)
+        }
+        result(nil)
+      case "updateConfig":
+        // Legacy: full config update — only handle selectedIndex for backwards compat
+        if let args = call.arguments as? [String: Any] {
+          let newIndex = args["selectedIndex"] as? Int ?? 0
+          if newIndex != self.tabBarView.currentSelectedIndex {
+            self.tabBarView.updateSelectedIndex(newIndex)
+          }
+        }
+        result(nil)
+      default:
         result(FlutterMethodNotImplemented)
       }
     }
@@ -148,8 +184,11 @@ class ExpandableTabBarNativeView: UIView {
 
   // Pill bar (holds tabs when collapsed, grid when expanded)
   private let pillContainer = UIView()
+  // Shadow host wraps pill — clipsToBounds on pill kills shadows, so we use a separate layer
+  private let pillShadowHost = UIView()
   // Toggle circle (separate from pill) — UIView instead of UIButton for glass compatibility
   private let toggleCircle = UIView()
+  private let toggleShadowHost = UIView()
   private var toggleIconView: UIImageView?
 
   // Pill internals
@@ -194,6 +233,50 @@ class ExpandableTabBarNativeView: UIView {
     updateTabSelection()
   }
 
+  /// Update style properties at runtime (colors, glossy, etc.)
+  func updateStyle(_ styleArgs: [String: Any]) {
+    if let v = styleArgs["activeIconColor"] as? Int {
+      style.activeIconColor = UIColor(hex: v)
+    }
+    if let v = styleArgs["inactiveIconColor"] as? Int {
+      style.inactiveIconColor = UIColor(hex: v)
+    }
+    if let v = styleArgs["toggleButtonIconColor"] as? Int {
+      style.toggleIconColor = UIColor(hex: v)
+      toggleIconView?.tintColor = style.toggleIconColor
+    }
+    // Re-apply icon tints for active/inactive
+    updateTabSelection()
+  }
+
+  /// Replace tabs and grid items at runtime
+  func updateItems(tabs newTabs: [NativeTabItem], gridItems newGridItems: [NativeGridItem], selectedIndex: Int) {
+    self.tabs = newTabs
+    self.gridItems = newGridItems
+    self.currentSelectedIndex = selectedIndex
+
+    // Rebuild tab buttons
+    for btn in tabButtons { btn.removeFromSuperview() }
+    tabButtons.removeAll()
+    if let stack = tabsRow.subviews.compactMap({ $0 as? UIStackView }).first {
+      stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      for (index, tab) in newTabs.enumerated() {
+        let btn = makeTabButton(tab: tab, index: index)
+        stack.addArrangedSubview(btn)
+        tabButtons.append(btn)
+      }
+    }
+
+    // Rebuild grid
+    gridOverlay.subviews.forEach { $0.removeFromSuperview() }
+    computeExpandedHeight()
+    buildGridContent()
+
+    // Update highlight position
+    hasLaidOutOnce = false
+    setNeedsLayout()
+  }
+
   // MARK: - Build UI
 
   private func buildUI() {
@@ -203,33 +286,48 @@ class ExpandableTabBarNativeView: UIView {
     let showToggle = style.togglePosition != "none" && !gridItems.isEmpty
     let isLeft = style.togglePosition == "left"
 
-    // --- Pill ---
+    // --- Shadow host (does NOT clip, holds the shadow) ---
+    pillShadowHost.translatesAutoresizingMaskIntoConstraints = false
+    pillShadowHost.backgroundColor = .clear
+    pillShadowHost.clipsToBounds = false
+    addSubview(pillShadowHost)
+
+    // --- Pill (clips content, sits inside shadow host) ---
     pillContainer.translatesAutoresizingMaskIntoConstraints = false
     pillContainer.clipsToBounds = true
     pillContainer.layer.cornerRadius = style.collapsedRadius
     pillContainer.layer.cornerCurve = .continuous
-    pillContainer.layer.borderWidth = 0.5
-    pillContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.1).cgColor
-    addSubview(pillContainer)
+    pillShadowHost.addSubview(pillContainer)
 
-    pillHeightConstraint = pillContainer.heightAnchor.constraint(equalToConstant: barHeight)
+    // Pin pill to shadow host edges
+    NSLayoutConstraint.activate([
+      pillContainer.leadingAnchor.constraint(equalTo: pillShadowHost.leadingAnchor),
+      pillContainer.trailingAnchor.constraint(equalTo: pillShadowHost.trailingAnchor),
+      pillContainer.topAnchor.constraint(equalTo: pillShadowHost.topAnchor),
+      pillContainer.bottomAnchor.constraint(equalTo: pillShadowHost.bottomAnchor),
+    ])
+
+    pillHeightConstraint = pillShadowHost.heightAnchor.constraint(equalToConstant: barHeight)
 
     var constraints: [NSLayoutConstraint] = [
       pillHeightConstraint,
-      pillContainer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+      pillShadowHost.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
     ]
 
     if showToggle && isLeft {
-      constraints.append(pillContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin + toggleSize + gap))
-      constraints.append(pillContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -sideMargin))
+      constraints.append(pillShadowHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin + toggleSize + gap))
+      constraints.append(pillShadowHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -sideMargin))
     } else if showToggle {
-      constraints.append(pillContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin))
-      constraints.append(pillContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(sideMargin + toggleSize + gap)))
+      constraints.append(pillShadowHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin))
+      constraints.append(pillShadowHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(sideMargin + toggleSize + gap)))
     } else {
-      constraints.append(pillContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin))
-      constraints.append(pillContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -sideMargin))
+      constraints.append(pillShadowHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin))
+      constraints.append(pillShadowHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -sideMargin))
     }
     NSLayoutConstraint.activate(constraints)
+
+    // Apply shadow to shadow host
+    applyShadow(to: pillShadowHost, radius: style.collapsedRadius)
 
     // Pill background
     setupPillBackground()
@@ -246,16 +344,27 @@ class ExpandableTabBarNativeView: UIView {
     }
   }
 
+  /// Configurable drop shadow matching native UITabBar depth
+  private func applyShadow(to view: UIView, radius cornerRadius: CGFloat) {
+    view.layer.shadowColor = UIColor.black.cgColor
+    view.layer.shadowOpacity = 0.35
+    view.layer.shadowOffset = CGSize(width: 0, height: 4)
+    view.layer.shadowRadius = 16
+    view.layer.shadowPath = UIBezierPath(roundedRect: view.bounds, cornerRadius: cornerRadius).cgPath
+  }
+
   private func setupPillBackground() {
     if style.enableGlossy {
-      addLiquidGlass(to: pillContainer)
+      addLiquidGlass(to: pillContainer, storeBlur: true)
     } else {
       pillContainer.backgroundColor = style.backgroundColor
     }
   }
 
-  /// Adds native Apple Liquid Glass (iOS 26+) with fallback for older versions
-  private func addLiquidGlass(to container: UIView) {
+  /// Adds native Apple Liquid Glass (iOS 26+) with polished fallback for older versions.
+  /// The fallback layers: blur → tint → specular top highlight → border
+  @discardableResult
+  private func addLiquidGlass(to container: UIView, storeBlur: Bool = false) -> UIVisualEffectView? {
     if #available(iOS 26.0, *) {
       // Native Apple Liquid Glass via UIGlassEffect
       let glassEffect = UIGlassEffect()
@@ -268,34 +377,78 @@ class ExpandableTabBarNativeView: UIView {
         effectView.topAnchor.constraint(equalTo: container.topAnchor),
         effectView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
       ])
-      blurView = effectView
+      if storeBlur { blurView = effectView }
+      return effectView
     } else {
-      // Fallback for iOS < 26: frosted blur + tint
-      let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+      // Fallback for iOS < 26: frosted blur + tint + specular highlight
+      let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
       blur.translatesAutoresizingMaskIntoConstraints = false
       container.addSubview(blur)
-      NSLayoutConstraint.activate([
-        blur.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-        blur.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-        blur.topAnchor.constraint(equalTo: container.topAnchor),
-        blur.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-      ])
-      blurView = blur
+      pinEdges(blur, to: container)
+      if storeBlur { blurView = blur }
 
+      // Subtle color tint over the blur
       let tint = UIView()
-      tint.backgroundColor = style.backgroundColor.withAlphaComponent(0.35)
+      tint.backgroundColor = style.backgroundColor.withAlphaComponent(0.25)
       tint.translatesAutoresizingMaskIntoConstraints = false
       blur.contentView.addSubview(tint)
-      NSLayoutConstraint.activate([
-        tint.leadingAnchor.constraint(equalTo: blur.contentView.leadingAnchor),
-        tint.trailingAnchor.constraint(equalTo: blur.contentView.trailingAnchor),
-        tint.topAnchor.constraint(equalTo: blur.contentView.topAnchor),
-        tint.bottomAnchor.constraint(equalTo: blur.contentView.bottomAnchor),
-      ])
+      pinEdges(tint, to: blur.contentView)
 
-      container.layer.borderWidth = 0.75
-      container.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+      // Specular top-edge highlight — mimics the bright reflection on real glass
+      let specular = CAGradientLayer()
+      specular.colors = [
+        UIColor.white.withAlphaComponent(0.28).cgColor,
+        UIColor.white.withAlphaComponent(0.0).cgColor,
+      ]
+      specular.startPoint = CGPoint(x: 0.5, y: 0)
+      specular.endPoint = CGPoint(x: 0.5, y: 1)
+      // Will be sized in layoutSubviews via tag lookup
+      specular.frame = CGRect(x: 0, y: 0, width: container.bounds.width, height: 1)
+      specular.name = "specularHighlight"
+      container.layer.addSublayer(specular)
+
+      // Glass border
+      container.layer.borderWidth = 0.5
+      container.layer.borderColor = UIColor.white.withAlphaComponent(0.2).cgColor
+
+      return blur
     }
+  }
+
+  /// Adds a lighter glass effect for nested elements (highlight, toggle, grid items)
+  @discardableResult
+  private func addInnerGlass(to container: UIView) -> UIVisualEffectView? {
+    if #available(iOS 26.0, *) {
+      let glassEffect = UIGlassEffect()
+      let effectView = UIVisualEffectView(effect: glassEffect)
+      effectView.translatesAutoresizingMaskIntoConstraints = false
+      effectView.isUserInteractionEnabled = false
+      container.addSubview(effectView)
+      pinEdges(effectView, to: container)
+      return effectView
+    } else {
+      // Lighter blur for inner elements
+      let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+      blur.translatesAutoresizingMaskIntoConstraints = false
+      blur.isUserInteractionEnabled = false
+      container.addSubview(blur)
+      pinEdges(blur, to: container)
+
+      container.layer.borderWidth = 0.5
+      container.layer.borderColor = UIColor.white.withAlphaComponent(0.15).cgColor
+
+      return blur
+    }
+  }
+
+  /// Pins all edges of a subview to its parent
+  private func pinEdges(_ child: UIView, to parent: UIView) {
+    NSLayoutConstraint.activate([
+      child.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+      child.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+      child.topAnchor.constraint(equalTo: parent.topAnchor),
+      child.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
+    ])
   }
 
   // MARK: - Tabs Row
@@ -319,24 +472,8 @@ class ExpandableTabBarNativeView: UIView {
     slidingHighlight.clipsToBounds = true
     slidingHighlight.translatesAutoresizingMaskIntoConstraints = false
     if style.enableGlossy {
-      if #available(iOS 26.0, *) {
-        slidingHighlight.backgroundColor = .clear
-        let glassEffect = UIGlassEffect()
-        let effectView = UIVisualEffectView(effect: glassEffect)
-        effectView.translatesAutoresizingMaskIntoConstraints = false
-        effectView.isUserInteractionEnabled = false
-        slidingHighlight.addSubview(effectView)
-        NSLayoutConstraint.activate([
-          effectView.leadingAnchor.constraint(equalTo: slidingHighlight.leadingAnchor),
-          effectView.trailingAnchor.constraint(equalTo: slidingHighlight.trailingAnchor),
-          effectView.topAnchor.constraint(equalTo: slidingHighlight.topAnchor),
-          effectView.bottomAnchor.constraint(equalTo: slidingHighlight.bottomAnchor),
-        ])
-      } else {
-        slidingHighlight.backgroundColor = style.activeTabBgColor.withAlphaComponent(0.5)
-        slidingHighlight.layer.borderWidth = 0.5
-        slidingHighlight.layer.borderColor = UIColor.white.withAlphaComponent(0.1).cgColor
-      }
+      slidingHighlight.backgroundColor = .clear
+      addInnerGlass(to: slidingHighlight)
     } else {
       slidingHighlight.backgroundColor = style.activeTabBgColor
     }
@@ -381,7 +518,11 @@ class ExpandableTabBarNativeView: UIView {
       gridOverlay.bottomAnchor.constraint(lessThanOrEqualTo: pillContainer.bottomAnchor, constant: -16),
     ])
 
-    // Use UICollectionView-like manual layout with stack views per row
+    buildGridContent()
+  }
+
+  /// Populates grid overlay with cells — called on init and when items update.
+  private func buildGridContent() {
     let columns = style.gridColumns
     let spacing: CGFloat = 8
     let totalRows = (gridItems.count + columns - 1) / columns
@@ -411,7 +552,6 @@ class ExpandableTabBarNativeView: UIView {
           let cell = makeGridCell(item: gridItems[idx], index: idx)
           rowStack.addArrangedSubview(cell)
         } else {
-          // Empty spacer for incomplete rows
           let spacer = UIView()
           rowStack.addArrangedSubview(spacer)
         }
@@ -440,26 +580,14 @@ class ExpandableTabBarNativeView: UIView {
     toggleCircle.layer.cornerCurve = .continuous
     toggleCircle.isUserInteractionEnabled = true
 
-    // Glass background
+    // Glass background — use shadow host so toggle can clip AND cast shadow
+    toggleShadowHost.translatesAutoresizingMaskIntoConstraints = false
+    toggleShadowHost.backgroundColor = .clear
+    toggleShadowHost.clipsToBounds = false
+
     if style.enableGlossy {
-      if #available(iOS 26.0, *) {
-        toggleCircle.backgroundColor = .clear
-        let glassEffect = UIGlassEffect()
-        let effectView = UIVisualEffectView(effect: glassEffect)
-        effectView.translatesAutoresizingMaskIntoConstraints = false
-        effectView.isUserInteractionEnabled = false
-        toggleCircle.addSubview(effectView)
-        NSLayoutConstraint.activate([
-          effectView.leadingAnchor.constraint(equalTo: toggleCircle.leadingAnchor),
-          effectView.trailingAnchor.constraint(equalTo: toggleCircle.trailingAnchor),
-          effectView.topAnchor.constraint(equalTo: toggleCircle.topAnchor),
-          effectView.bottomAnchor.constraint(equalTo: toggleCircle.bottomAnchor),
-        ])
-      } else {
-        toggleCircle.backgroundColor = style.toggleBgColor.withAlphaComponent(0.5)
-        toggleCircle.layer.borderWidth = 0.75
-        toggleCircle.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
-      }
+      toggleCircle.backgroundColor = .clear
+      addInnerGlass(to: toggleCircle)
     } else {
       toggleCircle.backgroundColor = style.toggleBgColor
       toggleCircle.layer.borderWidth = 0.5
@@ -486,17 +614,29 @@ class ExpandableTabBarNativeView: UIView {
     let tap = UITapGestureRecognizer(target: self, action: #selector(toggleTapped))
     toggleCircle.addGestureRecognizer(tap)
 
-    addSubview(toggleCircle)
+    // Add toggle inside shadow host
+    addSubview(toggleShadowHost)
+    toggleShadowHost.addSubview(toggleCircle)
+    toggleCircle.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      toggleCircle.leadingAnchor.constraint(equalTo: toggleShadowHost.leadingAnchor),
+      toggleCircle.trailingAnchor.constraint(equalTo: toggleShadowHost.trailingAnchor),
+      toggleCircle.topAnchor.constraint(equalTo: toggleShadowHost.topAnchor),
+      toggleCircle.bottomAnchor.constraint(equalTo: toggleShadowHost.bottomAnchor),
+    ])
+
+    // Apply shadow to toggle
+    applyShadow(to: toggleShadowHost, radius: toggleSize / 2)
 
     var tc: [NSLayoutConstraint] = [
-      toggleCircle.widthAnchor.constraint(equalToConstant: toggleSize),
-      toggleCircle.heightAnchor.constraint(equalToConstant: toggleSize),
-      toggleCircle.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+      toggleShadowHost.widthAnchor.constraint(equalToConstant: toggleSize),
+      toggleShadowHost.heightAnchor.constraint(equalToConstant: toggleSize),
+      toggleShadowHost.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
     ]
     if isLeft {
-      tc.append(toggleCircle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin))
+      tc.append(toggleShadowHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: sideMargin))
     } else {
-      tc.append(toggleCircle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -sideMargin))
+      tc.append(toggleShadowHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -sideMargin))
     }
     NSLayoutConstraint.activate(tc)
   }
@@ -529,14 +669,21 @@ class ExpandableTabBarNativeView: UIView {
   private func makeGridCell(item: NativeGridItem, index: Int) -> UIView {
     let cell = UIView()
 
-    // Icon background — flat by default, glows on tap
+    // Icon background — glass when enabled, flat otherwise
     let iconBg = UIView()
-    iconBg.backgroundColor = style.gridIconBgColor
     iconBg.layer.cornerRadius = style.gridItemRadius
     iconBg.layer.cornerCurve = .continuous
     iconBg.clipsToBounds = true
     iconBg.translatesAutoresizingMaskIntoConstraints = false
     iconBg.tag = 100
+    if style.enableGlossy {
+      // Dark tinted background with glass-style border — no blur to avoid white flash on expand
+      iconBg.backgroundColor = style.gridIconBgColor.withAlphaComponent(0.6)
+      iconBg.layer.borderWidth = 0.5
+      iconBg.layer.borderColor = UIColor.white.withAlphaComponent(0.12).cgColor
+    } else {
+      iconBg.backgroundColor = style.gridIconBgColor
+    }
     cell.addSubview(iconBg)
 
     // Icon image
@@ -610,12 +757,17 @@ class ExpandableTabBarNativeView: UIView {
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
     if let iconBg = v.viewWithTag(100) {
-      // Flash glow on tap — bright bg then fade back
-      let originalColor = style.gridIconBgColor
-      let glowColor = UIColor.white.withAlphaComponent(0.25)
-      iconBg.backgroundColor = glowColor
+      // Flash glow on tap — overlay then fade out
+      let glowOverlay = UIView()
+      glowOverlay.backgroundColor = UIColor.white.withAlphaComponent(0.25)
+      glowOverlay.frame = iconBg.bounds
+      glowOverlay.layer.cornerRadius = iconBg.layer.cornerRadius
+      glowOverlay.clipsToBounds = true
+      iconBg.addSubview(glowOverlay)
       UIView.animate(withDuration: 0.35, delay: 0, options: .curveEaseOut) {
-        iconBg.backgroundColor = originalColor
+        glowOverlay.alpha = 0
+      } completion: { _ in
+        glowOverlay.removeFromSuperview()
       }
     }
     channel.invokeMethod("onGridItemTapped", arguments: v.tag)
@@ -654,23 +806,39 @@ class ExpandableTabBarNativeView: UIView {
     ) {
       self.pillHeightConstraint.constant = targetH
       self.pillContainer.layer.cornerRadius = targetR
+      self.pillShadowHost.layer.shadowPath = UIBezierPath(
+        roundedRect: CGRect(x: 0, y: 0, width: self.pillShadowHost.bounds.width, height: targetH),
+        cornerRadius: targetR
+      ).cgPath
       self.tabsRow.alpha = self.isExpanded ? 0 : 1
       self.gridOverlay.alpha = self.isExpanded ? 1 : 0
-      self.toggleCircle.transform = CGAffineTransform(rotationAngle: angle)
+      self.toggleShadowHost.transform = CGAffineTransform(rotationAngle: angle)
       self.superview?.layoutIfNeeded()
     }
   }
 
   private func updateTabSelection() {
+    let symConfig = UIImage.SymbolConfiguration(pointSize: tabIconSize, weight: .medium)
+
     for (index, btn) in tabButtons.enumerated() {
       let isSelected = index == currentSelectedIndex
       let tab = tabs[index]
       let iconName = (isSelected ? tab.activeIcon : nil) ?? tab.icon
-      let symConfig = UIImage.SymbolConfiguration(pointSize: tabIconSize, weight: .medium)
+      let newImage = UIImage(systemName: iconName, withConfiguration: symConfig)
+      let newTint = isSelected ? style.activeIconColor : style.inactiveIconColor
 
-      UIView.animate(withDuration: 0.25, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.5) {
-        btn.tintColor = isSelected ? self.style.activeIconColor : self.style.inactiveIconColor
-        btn.setImage(UIImage(systemName: iconName, withConfiguration: symConfig), for: .normal)
+      // Cross-dissolve icon swap — matches native UITabBar transition
+      UIView.transition(with: btn, duration: 0.25, options: .transitionCrossDissolve) {
+        btn.setImage(newImage, for: .normal)
+        btn.tintColor = newTint
+      }
+
+      // Subtle bounce on the newly selected tab
+      if isSelected {
+        btn.transform = CGAffineTransform(scaleX: 0.85, y: 0.85)
+        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.5, initialSpringVelocity: 0.3) {
+          btn.transform = .identity
+        }
       }
     }
 
@@ -688,6 +856,24 @@ class ExpandableTabBarNativeView: UIView {
   private var hasLaidOutOnce = false
   override func layoutSubviews() {
     super.layoutSubviews()
+
+    // Update shadow paths to match current bounds
+    let pillRadius = pillContainer.layer.cornerRadius
+    pillShadowHost.layer.shadowPath = UIBezierPath(
+      roundedRect: pillShadowHost.bounds, cornerRadius: pillRadius
+    ).cgPath
+    toggleShadowHost.layer.shadowPath = UIBezierPath(
+      roundedRect: toggleShadowHost.bounds, cornerRadius: toggleSize / 2
+    ).cgPath
+
+    // Update specular highlight width
+    if let specular = pillContainer.layer.sublayers?.first(where: { $0.name == "specularHighlight" }) {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      specular.frame = CGRect(x: 0, y: 0, width: pillContainer.bounds.width, height: 1)
+      CATransaction.commit()
+    }
+
     if !tabButtons.isEmpty && currentSelectedIndex < tabButtons.count {
       let btn = tabButtons[currentSelectedIndex]
       // Convert button center from its superview (stack) to tabsRow coordinates

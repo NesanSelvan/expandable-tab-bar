@@ -116,9 +116,20 @@ class _NativeTabBarView extends StatefulWidget {
 class _NativeTabBarViewState extends State<_NativeTabBarView> {
   MethodChannel? _channel;
 
+  // State cache — only send changed props to native (like cupertino_native)
+  int? _lastSelectedIndex;
+  List<Map<String, dynamic>>? _lastTabs;
+  List<Map<String, dynamic>>? _lastGridItems;
+  Map<String, dynamic>? _lastStyle;
+
   void _onPlatformViewCreated(int viewId) {
     _channel = MethodChannel('expandable_tab_bar_view_$viewId');
     _channel!.setMethodCallHandler(_handleCall);
+    // Cache initial state
+    _lastSelectedIndex = widget.config['selectedIndex'] as int? ?? 0;
+    _lastTabs = _extractTabs(widget.config);
+    _lastGridItems = _extractGridItems(widget.config);
+    _lastStyle = widget.config['style'] as Map<String, dynamic>?;
   }
 
   Future<dynamic> _handleCall(MethodCall call) async {
@@ -133,9 +144,87 @@ class _NativeTabBarViewState extends State<_NativeTabBarView> {
   }
 
   @override
+  void dispose() {
+    _channel?.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant _NativeTabBarView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _channel?.invokeMethod('updateConfig', widget.config);
+    _syncPropsToNative();
+  }
+
+  /// Only sends changed properties to native — avoids redundant updates.
+  Future<void> _syncPropsToNative() async {
+    final ch = _channel;
+    if (ch == null) return;
+
+    final newIndex = widget.config['selectedIndex'] as int? ?? 0;
+    if (_lastSelectedIndex != newIndex) {
+      await ch.invokeMethod('setSelectedIndex', {'index': newIndex});
+      _lastSelectedIndex = newIndex;
+    }
+
+    final newStyle = widget.config['style'] as Map<String, dynamic>?;
+    if (newStyle != null && !_mapEquals(newStyle, _lastStyle)) {
+      await ch.invokeMethod('setStyle', newStyle);
+      _lastStyle = Map<String, dynamic>.from(newStyle);
+    }
+
+    final newTabs = _extractTabs(widget.config);
+    if (!_listMapEquals(newTabs, _lastTabs)) {
+      await ch.invokeMethod('setItems', {
+        'tabs': newTabs,
+        'gridItems': _extractGridItems(widget.config),
+        'selectedIndex': newIndex,
+      });
+      _lastTabs = newTabs;
+      _lastGridItems = _extractGridItems(widget.config);
+    } else {
+      final newGridItems = _extractGridItems(widget.config);
+      if (!_listMapEquals(newGridItems, _lastGridItems)) {
+        await ch.invokeMethod('setItems', {
+          'tabs': newTabs,
+          'gridItems': newGridItems,
+          'selectedIndex': newIndex,
+        });
+        _lastGridItems = newGridItems;
+      }
+    }
+  }
+
+  List<Map<String, dynamic>> _extractTabs(Map<String, dynamic> config) {
+    final tabs = config['tabs'];
+    if (tabs is List) return tabs.cast<Map<String, dynamic>>();
+    return [];
+  }
+
+  List<Map<String, dynamic>> _extractGridItems(Map<String, dynamic> config) {
+    final items = config['gridItems'];
+    if (items is List) return items.cast<Map<String, dynamic>>();
+    return [];
+  }
+
+  bool _mapEquals(Map<String, dynamic>? a, Map<String, dynamic>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (final key in a.keys) {
+      if (a[key] != b[key]) return false;
+    }
+    return true;
+  }
+
+  bool _listMapEquals(
+    List<Map<String, dynamic>>? a,
+    List<Map<String, dynamic>>? b,
+  ) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_mapEquals(a[i], b[i])) return false;
+    }
+    return true;
   }
 
   @override
